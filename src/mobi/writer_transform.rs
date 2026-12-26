@@ -55,6 +55,7 @@ pub fn rewrite_html_references_fast(
     book_resources: &HashMap<String, crate::model::Resource>,
     link_counter_start: usize,
 ) -> RewriteResult {
+    let html = &relocate_inline_footnotes(html);
     let html = &writer_svg::rewrite_image_references(html, html_href, resource_map, book_resources);
     let mut output = Vec::with_capacity(html.len() + html.len() / 10); // ~10% overhead
     let mut links = Vec::new();
@@ -461,7 +462,10 @@ pub struct AidInsertResult {
 /// Strip EPUB-specific decorations from HTML, following the existing KF8
 /// compatibility policy. SVG subtrees and their inherited namespace bindings
 /// are preserved: stripping these breaks SVG image references and geometry.
+/// Footnote-related `epub:type` values (`footnote`, `noteref`, `endnote`,
+/// `rearnote`) and `xmlns:epub` are also kept when present.
 pub fn strip_xml_namespaces(html: &[u8]) -> Vec<u8> {
+    let keep_epub_footnotes = has_footnote_epub_type(html);
     let mut out = Vec::with_capacity(html.len());
     let mut pos = 0;
     let context = writer_svg::context(html);
@@ -613,6 +617,7 @@ pub fn strip_xml_namespaces(html: &[u8]) -> Vec<u8> {
             };
 
             // Decide whether to drop this attribute.
+            let attr_slice = &html[name_start..value_end];
             let needed_namespace = name.strip_prefix(b"xmlns:").is_some_and(|prefix| {
                 // If parsing failed, don't introduce unbound prefixes by
                 // deleting declarations whose use we couldn't establish.
@@ -620,7 +625,7 @@ pub fn strip_xml_namespaces(html: &[u8]) -> Vec<u8> {
                     std::str::from_utf8(prefix).is_ok_and(|p| names.contains(p))
                 })
             });
-            let drop = !needed_namespace && should_drop_attr(name);
+            let drop = !needed_namespace && should_drop_attr(name, attr_slice, keep_epub_footnotes);
 
             if !drop {
                 out.extend_from_slice(&html[ws_start..value_end]);
@@ -635,7 +640,38 @@ pub fn strip_xml_namespaces(html: &[u8]) -> Vec<u8> {
     out
 }
 
-fn should_drop_attr(name: &[u8]) -> bool {
+fn has_footnote_epub_type(html: &[u8]) -> bool {
+    if memmem::find(html, b"epub:type").is_none() {
+        return false;
+    }
+    memmem::find(html, b"footnote").is_some()
+        || memmem::find(html, b"noteref").is_some()
+        || memmem::find(html, b"endnote").is_some()
+        || memmem::find(html, b"rearnote").is_some()
+}
+
+fn is_footnote_epub_type_attr(attr_slice: &[u8]) -> bool {
+    let Some(eq) = memchr::memchr(b'=', attr_slice) else {
+        return false;
+    };
+    let val = attr_slice[eq + 1..].trim_with(|c| c == '"' || c == '\'' || c.is_ascii_whitespace());
+    val.split(|b| b.is_ascii_whitespace()).any(|t| {
+        t.eq_ignore_ascii_case(b"footnote")
+            || t.eq_ignore_ascii_case(b"noteref")
+            || t.eq_ignore_ascii_case(b"endnote")
+            || t.eq_ignore_ascii_case(b"rearnote")
+    })
+}
+
+fn should_drop_attr(name: &[u8], attr_slice: &[u8], keep_epub_footnotes: bool) -> bool {
+    if keep_epub_footnotes {
+        if name.eq_ignore_ascii_case(b"xmlns:epub") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(b"epub:type") && is_footnote_epub_type_attr(attr_slice) {
+            return false;
+        }
+    }
     if name.starts_with(b"xmlns:") {
         return true;
     }
@@ -665,10 +701,7 @@ fn should_drop_attr(name: &[u8]) -> bool {
         }
     }
     // Bare `role="..."` (no prefix). Drop too — same reasoning as above.
-    if name.eq_ignore_ascii_case(b"role") {
-        return true;
-    }
-    false
+    name.eq_ignore_ascii_case(b"role")
 }
 
 /// Optimized aid attribute insertion using byte operations
@@ -813,6 +846,410 @@ pub fn add_aid_attributes_fast(
     }
 }
 
+/// Move inline `<aside epub:type="footnote" id="...">...</aside>` elements out
+/// of the body flow and append them at the end of `</body>` (in document order).
+///
+/// EPUB3 / Duokan readers hide `<aside epub:type="footnote">` from normal flow
+/// and show it as a popup, so publishers often place the `<aside>` directly
+/// above the paragraph that cites it. Kindle's KF8 and KFX renderers do not
+/// hide inline `<aside>` elements in reading flow, so every note appears above
+/// its citing paragraph.
+///
+/// Trailing endnotes (with no substantive opening tags or text after them
+/// before `</body>`) are left untouched. When a relocated note contains no
+/// `<a>` link, its matching same-file `<a href="#id">` is given a unique `id`
+/// (if it lacks one) and a minimal `<a href="#ref_id">↑</a> ` backlink is
+/// prepended inside the first `<li>`/`<p>` (or after `<aside ...>`).
+pub fn relocate_inline_footnotes(html: &[u8]) -> Vec<u8> {
+    if memmem::find(html, b"footnote").is_none() || memmem::find(html, b"<aside").is_none() {
+        return html.to_vec();
+    }
+    let Some((body_start, body_end)) = find_body_bounds(html) else {
+        return html.to_vec();
+    };
+
+    struct FootnoteAside {
+        start: usize,
+        end: usize,
+        id: String,
+    }
+    let mut asides: Vec<FootnoteAside> = Vec::new();
+    let mut last_non_footnote_end: usize = body_start;
+    let mut i = body_start;
+    while i < body_end {
+        let Some(rel) = memchr::memchr(b'<', &html[i..body_end]) else {
+            if html[i..body_end].iter().any(|b| !b.is_ascii_whitespace()) {
+                last_non_footnote_end = body_end;
+            }
+            break;
+        };
+        let ts = i + rel;
+        if html[i..ts].iter().any(|b| !b.is_ascii_whitespace()) {
+            last_non_footnote_end = ts;
+        }
+        if html[ts..body_end].starts_with(b"<!--") {
+            let end = memmem::find(&html[ts + 4..body_end], b"-->")
+                .map(|r| ts + 4 + r + 3)
+                .unwrap_or(body_end);
+            i = end;
+            continue;
+        }
+        let Some(te) = find_tag_end(&html[..body_end], ts) else {
+            break;
+        };
+        let tag = &html[ts..te];
+        let (is_close, name) = parse_tag_name(tag);
+        if !is_close && name.eq_ignore_ascii_case(b"aside") {
+            let aside_end = if tag.ends_with(b"/>") {
+                te
+            } else {
+                let mut depth = 1usize;
+                let mut j = te;
+                let mut found_end = te;
+                while j < body_end {
+                    let Some(r2) = memchr::memchr(b'<', &html[j..body_end]) else {
+                        break;
+                    };
+                    let s2 = j + r2;
+                    if html[s2..body_end].starts_with(b"<!--") {
+                        j = memmem::find(&html[s2 + 4..body_end], b"-->")
+                            .map(|r| s2 + 4 + r + 3)
+                            .unwrap_or(body_end);
+                        continue;
+                    }
+                    let Some(e2) = find_tag_end(&html[..body_end], s2) else {
+                        break;
+                    };
+                    let t2 = &html[s2..e2];
+                    let (c2, n2) = parse_tag_name(t2);
+                    if n2.eq_ignore_ascii_case(b"aside") && !t2.ends_with(b"/>") {
+                        if c2 {
+                            depth -= 1;
+                            if depth == 0 {
+                                found_end = e2;
+                                break;
+                            }
+                        } else {
+                            depth += 1;
+                        }
+                    }
+                    j = e2;
+                }
+                found_end
+            };
+
+            if has_epub_type_token(tag, b"footnote")
+                && let Some(id_bytes) = extract_attr_ws(tag, b"id")
+                && !id_bytes.is_empty()
+            {
+                asides.push(FootnoteAside {
+                    start: ts,
+                    end: aside_end,
+                    id: String::from_utf8_lossy(id_bytes).to_string(),
+                });
+                i = aside_end;
+                continue;
+            }
+            last_non_footnote_end = aside_end;
+            i = aside_end;
+            continue;
+        }
+        if !is_close {
+            last_non_footnote_end = te;
+        }
+        i = te;
+    }
+
+    let to_move: Vec<&FootnoteAside> = asides
+        .iter()
+        .filter(|a| a.start < last_non_footnote_end)
+        .collect();
+    if to_move.is_empty() {
+        return html.to_vec();
+    }
+
+    let mut removed_ranges: Vec<(usize, usize)> =
+        to_move.iter().map(|a| (a.start, a.end)).collect();
+    removed_ranges.sort_by_key(|r| r.0);
+
+    let mut body_without_asides = Vec::with_capacity(html.len());
+    let mut pos = 0;
+    for &(s, e) in &removed_ranges {
+        body_without_asides.extend_from_slice(&html[pos..s]);
+        pos = e;
+    }
+    body_without_asides.extend_from_slice(&html[pos..body_end]);
+
+    let mut existing_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scan = 0;
+    while let Some(rel) = memchr::memchr(b'<', &body_without_asides[scan..]) {
+        let ts = scan + rel;
+        if body_without_asides[ts..].starts_with(b"<!--") {
+            scan = memmem::find(&body_without_asides[ts + 4..], b"-->")
+                .map(|r| ts + 4 + r + 3)
+                .unwrap_or(body_without_asides.len());
+            continue;
+        }
+        let Some(te) = find_tag_end(&body_without_asides, ts) else {
+            break;
+        };
+        let tag = &body_without_asides[ts..te];
+        if !tag.starts_with(b"</")
+            && let Some(id_val) = extract_attr_ws(tag, b"id")
+        {
+            existing_ids.insert(String::from_utf8_lossy(id_val).to_string());
+        }
+        scan = te;
+    }
+    for a in &to_move {
+        existing_ids.insert(a.id.clone());
+    }
+
+    let mut ref_anchors: HashMap<String, (usize, usize, Option<String>)> = HashMap::new();
+    scan = 0;
+    while let Some(rel) = memchr::memchr(b'<', &body_without_asides[scan..]) {
+        let ts = scan + rel;
+        if body_without_asides[ts..].starts_with(b"<!--") {
+            scan = memmem::find(&body_without_asides[ts + 4..], b"-->")
+                .map(|r| ts + 4 + r + 3)
+                .unwrap_or(body_without_asides.len());
+            continue;
+        }
+        let Some(te) = find_tag_end(&body_without_asides, ts) else {
+            break;
+        };
+        let tag = &body_without_asides[ts..te];
+        let (is_close, name) = parse_tag_name(tag);
+        if !is_close
+            && name.eq_ignore_ascii_case(b"a")
+            && let Some(href) = extract_attr_ws(tag, b"href")
+            && let Some(frag) = href.strip_prefix(b"#")
+            && !frag.is_empty()
+        {
+            let frag_s = String::from_utf8_lossy(frag).to_string();
+            let existing_id =
+                extract_attr_ws(tag, b"id").map(|b| String::from_utf8_lossy(b).to_string());
+            ref_anchors.entry(frag_s).or_insert((ts, te, existing_id));
+        }
+        scan = te;
+    }
+
+    let mut anchor_id_injections: Vec<(usize, String)> = Vec::new();
+    let mut relocated_blocks: Vec<Vec<u8>> = Vec::with_capacity(to_move.len());
+    for a in &to_move {
+        let raw_aside = &html[a.start..a.end];
+        let has_inner_link = memmem::find(raw_aside, b"<a ").is_some()
+            || memmem::find(raw_aside, b"<a\t").is_some()
+            || memmem::find(raw_aside, b"<a\n").is_some();
+        if has_inner_link {
+            relocated_blocks.push(raw_aside.to_vec());
+            continue;
+        }
+        let Some(&(ats, ate, ref existing_id)) = ref_anchors.get(&a.id) else {
+            relocated_blocks.push(raw_aside.to_vec());
+            continue;
+        };
+        let ref_id = if let Some(id) = existing_id {
+            id.clone()
+        } else {
+            let base = format!("noteref-{}", a.id);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while existing_ids.contains(&candidate) {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            existing_ids.insert(candidate.clone());
+            let atag = &body_without_asides[ats..ate];
+            let insert_pos = if atag.ends_with(b"/>") {
+                ate - 2
+            } else {
+                ate - 1
+            };
+            anchor_id_injections.push((insert_pos, candidate.clone()));
+            candidate
+        };
+        relocated_blocks.push(insert_footnote_backlink(raw_aside, &ref_id));
+    }
+
+    anchor_id_injections.sort_by_key(|(p, _)| *p);
+    let mut out = Vec::with_capacity(html.len() + relocated_blocks.len() * 48);
+    let mut p = 0;
+    for (ins_pos, id_val) in anchor_id_injections {
+        out.extend_from_slice(&body_without_asides[p..ins_pos]);
+        out.extend_from_slice(b" id=\"");
+        out.extend_from_slice(id_val.as_bytes());
+        out.push(b'"');
+        p = ins_pos;
+    }
+    out.extend_from_slice(&body_without_asides[p..]);
+
+    out.push(b'\n');
+    for block in &relocated_blocks {
+        out.extend_from_slice(block);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(&html[body_end..]);
+    out
+}
+
+fn find_tag_end(html: &[u8], tag_start: usize) -> Option<usize> {
+    let mut i = tag_start + 1;
+    let mut in_quote: Option<u8> = None;
+    while i < html.len() {
+        let c = html[i];
+        match in_quote {
+            Some(q) if c == q => in_quote = None,
+            None => match c {
+                b'"' | b'\'' => in_quote = Some(c),
+                b'>' => return Some(i + 1),
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_tag_name(tag: &[u8]) -> (bool, &[u8]) {
+    let (is_close, mut i) = if tag.starts_with(b"</") {
+        (true, 2)
+    } else {
+        (false, 1)
+    };
+    while i < tag.len() && tag[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < tag.len() && !tag[i].is_ascii_whitespace() && tag[i] != b'>' && tag[i] != b'/' {
+        i += 1;
+    }
+    (is_close, &tag[start..i])
+}
+
+fn extract_attr_ws<'a>(tag: &'a [u8], attr_name: &[u8]) -> Option<&'a [u8]> {
+    let (_, name) = parse_tag_name(tag);
+    let name_end = (name.as_ptr() as usize) - (tag.as_ptr() as usize) + name.len();
+    let mut p = name_end;
+    let limit = tag.len().saturating_sub(1);
+    while p < limit {
+        while p < limit && tag[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= limit || tag[p] == b'/' || tag[p] == b'>' {
+            break;
+        }
+        let ns = p;
+        while p < limit && !tag[p].is_ascii_whitespace() && !matches!(tag[p], b'=' | b'/' | b'>') {
+            p += 1;
+        }
+        let aname = &tag[ns..p];
+        while p < limit && tag[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let val = if p < limit && tag[p] == b'=' {
+            p += 1;
+            while p < limit && tag[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < limit && (tag[p] == b'"' || tag[p] == b'\'') {
+                let q = tag[p];
+                p += 1;
+                let vs = p;
+                while p < limit && tag[p] != q {
+                    p += 1;
+                }
+                let v = &tag[vs..p];
+                if p < limit {
+                    p += 1;
+                }
+                v
+            } else {
+                let vs = p;
+                while p < limit && !tag[p].is_ascii_whitespace() && tag[p] != b'/' && tag[p] != b'>'
+                {
+                    p += 1;
+                }
+                &tag[vs..p]
+            }
+        } else {
+            &[]
+        };
+        if aname.eq_ignore_ascii_case(attr_name) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn has_epub_type_token(tag: &[u8], token: &[u8]) -> bool {
+    let Some(val) = extract_attr_ws(tag, b"epub:type") else {
+        return false;
+    };
+    val.split(|b| b.is_ascii_whitespace())
+        .any(|t| t.eq_ignore_ascii_case(token))
+}
+
+fn find_body_bounds(html: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    let mut body_content_start = None;
+    let mut body_close_start = None;
+    while let Some(rel) = memchr::memchr(b'<', &html[i..]) {
+        let ts = i + rel;
+        if html[ts..].starts_with(b"<!--") {
+            let end = memmem::find(&html[ts + 4..], b"-->")
+                .map(|r| ts + 4 + r + 3)
+                .unwrap_or(html.len());
+            i = end;
+            continue;
+        }
+        let Some(te) = find_tag_end(html, ts) else {
+            break;
+        };
+        let (is_close, name) = parse_tag_name(&html[ts..te]);
+        if !is_close && body_content_start.is_none() && name.eq_ignore_ascii_case(b"body") {
+            body_content_start = Some(te);
+        } else if is_close && body_content_start.is_some() && name.eq_ignore_ascii_case(b"body") {
+            body_close_start = Some(ts);
+        }
+        i = te;
+    }
+    Some((body_content_start?, body_close_start?))
+}
+
+fn insert_footnote_backlink(aside: &[u8], ref_id: &str) -> Vec<u8> {
+    let open_end = find_tag_end(aside, 0).unwrap_or(aside.len());
+    let mut insert_at = open_end;
+    let mut i = open_end;
+    while let Some(rel) = memchr::memchr(b'<', &aside[i..]) {
+        let ts = i + rel;
+        if aside[ts..].starts_with(b"<!--") {
+            let end = memmem::find(&aside[ts + 4..], b"-->")
+                .map(|r| ts + 4 + r + 3)
+                .unwrap_or(aside.len());
+            i = end;
+            continue;
+        }
+        let Some(te) = find_tag_end(aside, ts) else {
+            break;
+        };
+        let (is_close, name) = parse_tag_name(&aside[ts..te]);
+        if !is_close && (name.eq_ignore_ascii_case(b"li") || name.eq_ignore_ascii_case(b"p")) {
+            insert_at = te;
+            break;
+        }
+        i = te;
+    }
+    let mut out = Vec::with_capacity(aside.len() + ref_id.len() + 24);
+    out.extend_from_slice(&aside[..insert_at]);
+    out.extend_from_slice(b"<a href=\"#");
+    out.extend_from_slice(ref_id.as_bytes());
+    out.extend_from_slice(b"\">\xe2\x86\x91</a> ");
+    out.extend_from_slice(&aside[insert_at..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +1336,48 @@ mod tests {
             writer_svg::rewrite_image_references(html, "c.xhtml", &HashMap::new(), &HashMap::new()),
             html
         );
+    }
+
+    #[test]
+    fn relocate_inline_footnotes_moves_aside_and_adds_backlink() {
+        let html = br##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><div><aside epub:type="footnote" id="fn-1"><ol><li>note text</li></ol></aside><p>body <sup><a epub:type="noteref" href="#fn-1">1</a></sup></p></div></body></html>"##;
+        let out = String::from_utf8(relocate_inline_footnotes(html)).unwrap();
+        let p_pos = out.find("<p>body").unwrap();
+        let aside_pos = out
+            .find("<aside epub:type=\"footnote\" id=\"fn-1\">")
+            .unwrap();
+        let body_end = out.find("</body>").unwrap();
+        assert!(p_pos < aside_pos, "aside should follow body text: {out}");
+        assert!(
+            aside_pos < body_end,
+            "aside should stay inside </body>: {out}"
+        );
+        assert!(out.contains("id=\"noteref-fn-1\""), "{out}");
+        assert!(
+            out.contains("<a href=\"#noteref-fn-1\">↑</a> note text"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn relocate_inline_footnotes_keeps_trailing_endnotes() {
+        let html = br#"<html><body><p>notes intro</p><aside epub:type="footnote" id="fn-1"><p><a href="ch1.xhtml#ref1">[1]</a> note</p></aside><aside epub:type="footnote" id="fn-2"><p><a href="ch1.xhtml#ref2">[2]</a> note 2</p></aside></body></html>"#;
+        assert_eq!(relocate_inline_footnotes(html), html.to_vec());
+    }
+
+    #[test]
+    fn strip_xml_namespaces_preserves_epub_footnote_semantics() {
+        let html = br##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh"><body epub:type="bodymatter"><p><a epub:type="noteref" href="#fn1" role="doc-noteref">1</a></p><aside epub:type="footnote" id="fn1"><p>note</p></aside></body></html>"##;
+        let out = String::from_utf8(strip_xml_namespaces(html)).unwrap();
+        assert!(
+            out.contains("xmlns:epub=\"http://www.idpf.org/2007/ops\""),
+            "{out}"
+        );
+        assert!(out.contains("epub:type=\"noteref\""), "{out}");
+        assert!(out.contains("epub:type=\"footnote\""), "{out}");
+        assert!(!out.contains("xml:lang"), "{out}");
+        assert!(!out.contains("bodymatter"), "{out}");
+        assert!(!out.contains("role="), "{out}");
     }
 }
 

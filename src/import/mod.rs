@@ -292,7 +292,12 @@ pub(crate) fn compile_chapter_html(
 ) -> Chapter {
     let hint_encoding = crate::util::extract_xml_encoding(html_bytes);
     let html_str = crate::util::decode_text(html_bytes, hint_encoding);
-    let dom = crate::dom::parse_dom(&html_str);
+    // Move inline `<aside epub:type="footnote">` blocks to the end of `</body>`
+    // and ensure bidirectional links before building the IR, so KFX/normalized
+    // exports do not render Duokan/EPUB3 notes above the citing paragraph.
+    let relocated = crate::mobi::writer_transform::relocate_inline_footnotes(html_str.as_bytes());
+    let relocated_str = String::from_utf8_lossy(&relocated);
+    let dom = crate::dom::parse_dom(&relocated_str);
 
     // Extract stylesheet references
     let (linked, inline) = crate::dom::extract_stylesheets_from_dom(&dom);

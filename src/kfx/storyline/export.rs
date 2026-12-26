@@ -671,6 +671,21 @@ pub(super) fn flatten_inline_content(
                 }
             }
         }
+        // IMAGE inside an inline noteref link (e.g. Duokan footnote icon PNG):
+        // KFX text spans cannot carry inline image nodes, so emit a compact
+        // visible marker to keep the popup trigger clickable instead of
+        // dropping it into an empty/zero-width span.
+        Role::Image
+            if effective_state
+                .epub_type
+                .as_deref()
+                .is_some_and(|t| t.split_whitespace().any(|w| w == "noteref")) =>
+        {
+            segments.push(FlatSegment {
+                text: "[*]".to_string(),
+                state: effective_state,
+            });
+        }
         // CONTAINERS (Link, Inline, etc.): Recurse with accumulated state
         _ => {
             let children: Vec<_> = chapter.children(node_id).collect();
