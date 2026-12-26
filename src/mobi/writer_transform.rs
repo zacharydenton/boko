@@ -701,10 +701,7 @@ fn should_drop_attr(name: &[u8], attr_slice: &[u8], keep_epub_footnotes: bool) -
         }
     }
     // Bare `role="..."` (no prefix). Drop too — same reasoning as above.
-    if name.eq_ignore_ascii_case(b"role") {
-        return true;
-    }
-    false
+    name.eq_ignore_ascii_case(b"role")
 }
 
 /// Optimized aid attribute insertion using byte operations
