@@ -458,24 +458,98 @@ fn extract_body_aid(skel_prefix: &[u8]) -> Option<String> {
     )
 }
 
+fn is_block_boundary_tag(name: &[u8]) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_slice(),
+        b"p" | b"div"
+            | b"aside"
+            | b"section"
+            | b"article"
+            | b"blockquote"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"ol"
+            | b"ul"
+            | b"li"
+            | b"dl"
+            | b"dt"
+            | b"dd"
+            | b"pre"
+            | b"table"
+            | b"thead"
+            | b"tbody"
+            | b"tfoot"
+            | b"tr"
+            | b"figure"
+            | b"figcaption"
+            | b"header"
+            | b"footer"
+            | b"nav"
+            | b"main"
+            | b"hr"
+    )
+}
+
+fn is_no_split_inside_tag(name: &[u8]) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_slice(),
+        b"p" | b"span"
+            | b"a"
+            | b"sup"
+            | b"sub"
+            | b"em"
+            | b"strong"
+            | b"b"
+            | b"i"
+            | b"u"
+            | b"s"
+            | b"small"
+            | b"big"
+            | b"code"
+            | b"cite"
+            | b"q"
+            | b"abbr"
+            | b"mark"
+            | b"font"
+            | b"label"
+            | b"time"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"li"
+            | b"pre"
+            | b"blockquote"
+            | b"table"
+            | b"tr"
+    )
+}
+
 /// Split body-content bytes into chunks of at most ~`max_size` bytes each,
-/// always cutting at HTML element boundaries (after a closing tag).
+/// cutting strictly at block-element closing boundaries outside paragraphs and
+/// inline runs.
 ///
-/// We walk the bytes looking for tag boundaries. After each closing tag or
-/// self-closing tag we're at a safe boundary, so we cut at the first such
-/// boundary once the in-progress chunk has reached `max_size` (first-fit).
-///
-/// Comments, processing instructions, CDATA, and doctypes are skipped over.
-/// A single element larger than `max_size` becomes one oversized chunk
-/// (rare; would need to recurse inside it to split further, which we don't
-/// here).
+/// Cutting inside `<p>` or `<span>` (e.g. right after an inline `<img/>` or
+/// `</sup>`) breaks Kindle's KF8 fragment style inheritance: the remainder of
+/// the paragraph loses its font/class styling and renders as a separate
+/// unstyled paragraph. We defer cutting until exiting those containers and
+/// hitting a block closing tag, falling back to any close tag only past
+/// `max_size * 4` so pathological files cannot freeze the renderer.
 fn split_body_into_chunks(body: &[u8], max_size: usize) -> Vec<Vec<u8>> {
     if body.is_empty() {
         return vec![Vec::new()];
     }
 
+    let hard_limit = max_size.saturating_mul(4);
     let mut chunks = Vec::new();
     let mut chunk_start = 0;
+    let mut no_split_depth = 0usize;
     let mut i = 0;
 
     while i < body.len() {
@@ -519,14 +593,34 @@ fn split_body_into_chunks(body: &[u8], max_size: usize) -> Vec<Vec<u8>> {
 
         let self_closing = j > 0 && body[j - 1] == b'/';
 
+        let mut ns = tag_start + if is_close { 2 } else { 1 };
+        while ns < j && body[ns].is_ascii_whitespace() {
+            ns += 1;
+        }
+        let mut ne = ns;
+        while ne < j && !body[ne].is_ascii_whitespace() && body[ne] != b'/' && body[ne] != b'>' {
+            ne += 1;
+        }
+        let tag_name = &body[ns..ne];
+
+        if !self_closing && is_no_split_inside_tag(tag_name) {
+            if is_close {
+                no_split_depth = no_split_depth.saturating_sub(1);
+            } else {
+                no_split_depth += 1;
+            }
+        }
+
         i = tag_end;
 
-        // Cut at the first element-closing boundary once we've reached the
-        // target size — first-fit rather than "prefer shallowest". A deep
-        // run that doesn't surface within target shouldn't be allowed to
-        // grow past the limit, which is exactly what Kindle's renderer
-        // can't handle.
-        if (is_close || self_closing) && (i - chunk_start) >= max_size {
+        let chunk_len = i - chunk_start;
+        let safe_block_cut = chunk_len >= max_size
+            && no_split_depth == 0
+            && (is_close || (self_closing && tag_name.eq_ignore_ascii_case(b"hr")))
+            && is_block_boundary_tag(tag_name);
+        let emergency_cut = chunk_len >= hard_limit && (is_close || self_closing);
+
+        if safe_block_cut || emergency_cut {
             chunks.push(body[chunk_start..i].to_vec());
             chunk_start = i;
         }
@@ -650,6 +744,21 @@ mod tests {
 #[cfg(test)]
 mod chunker_tests {
     use super::*;
+
+    #[test]
+    fn split_body_does_not_cut_inside_paragraph_or_inline() {
+        let p1 = format!(
+            "<p class=\"body\"><span class=\"txt\">{}<sup class=\"fn\"><a href=\"#n1\"><img src=\"i.png\"/></a></sup>{}</span></p>",
+            "a".repeat(80),
+            "b".repeat(80)
+        );
+        let p2 = "<p class=\"body\">tail</p>";
+        let body = format!("{p1}{p2}");
+        let chunks = split_body_into_chunks(body.as_bytes(), 100);
+        assert_eq!(chunks.len(), 2, "should split cleanly between paragraphs");
+        assert_eq!(String::from_utf8_lossy(&chunks[0]), p1);
+        assert_eq!(String::from_utf8_lossy(&chunks[1]), p2);
+    }
 
     #[test]
     fn aid_offset_points_at_tag_start() {

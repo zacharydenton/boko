@@ -316,6 +316,31 @@ fn utf8_overlap(text: &[u8], end: usize) -> usize {
     char_len.saturating_sub(have).min(text.len() - end)
 }
 
+/// Map a BCP-47 language tag (from book metadata) to the MOBI header LCID.
+fn mobi_language_code(lang: &str) -> u32 {
+    let norm = lang.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "zh-hans-sg" => 0x0804,
+        "zh-tw" | "zh-hant" | "zh-hant-tw" => 0x0404,
+        "zh-hk" | "zh-mo" | "zh-hant-hk" | "zh-hant-mo" => 0x0c04,
+        _ => match norm.split('-').next().unwrap_or("") {
+            "zh" => 0x04,
+            "de" => 0x07,
+            "en" => 0x09,
+            "es" => 0x0a,
+            "fr" => 0x0c,
+            "it" => 0x10,
+            "ja" => 0x11,
+            "ko" => 0x12,
+            "nl" => 0x13,
+            "pl" => 0x15,
+            "pt" => 0x16,
+            "ru" => 0x19,
+            _ => 0x09,
+        },
+    }
+}
+
 impl Kf8Builder {
     pub(super) fn resolve_link_placeholders(
         &self,
@@ -660,8 +685,8 @@ impl Kf8Builder {
         record0.extend_from_slice(&title_offset.to_be_bytes());
         record0.extend_from_slice(&(title_bytes.len() as u32).to_be_bytes());
 
-        // Language
-        record0.extend_from_slice(&0x09u32.to_be_bytes());
+        // Language (MOBI header LCID matching metadata.language)
+        record0.extend_from_slice(&mobi_language_code(&self.ctx.metadata.language).to_be_bytes());
 
         // Dictionary in/out
         record0.extend_from_slice(&0u32.to_be_bytes());
@@ -892,8 +917,11 @@ impl Kf8Builder {
         records.push((535, b"0730-890adc2".to_vec()));
 
         // Override Kindle fonts (528) — KF8 flag telling Kindle to honour
-        // embedded font @font-face rules.
-        records.push((528, b"true".to_vec()));
+        // embedded font @font-face rules. Only emit when the book actually
+        // embeds font files.
+        if !self.font_hrefs.is_empty() {
+            records.push((528, b"true".to_vec()));
+        }
 
         // Build EXTH
         let mut exth = Vec::new();
@@ -1072,6 +1100,19 @@ mod tests {
     fn test_sanitize_title() {
         assert_eq!(sanitize_title("Hello World"), "Hello_World");
         assert_eq!(sanitize_title("Test <Book>"), "Test_Book");
+    }
+
+    #[test]
+    fn mobi_language_code_maps_common_tags() {
+        assert_eq!(mobi_language_code("zh"), 0x04);
+        assert_eq!(mobi_language_code("zh-CN"), 0x0804);
+        assert_eq!(mobi_language_code("zh-Hans"), 0x0804);
+        assert_eq!(mobi_language_code("zh-TW"), 0x0404);
+        assert_eq!(mobi_language_code("zh-HK"), 0x0c04);
+        assert_eq!(mobi_language_code("en-US"), 0x09);
+        assert_eq!(mobi_language_code("ja"), 0x11);
+        assert_eq!(mobi_language_code("fr"), 0x0c);
+        assert_eq!(mobi_language_code(""), 0x09);
     }
 
     #[test]
