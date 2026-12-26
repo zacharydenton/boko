@@ -19,7 +19,7 @@ pub(super) fn survey_chapter(
     let _fragment_id = ctx.begin_chapter_survey(chapter_id, source_path);
 
     // Walk the IR tree
-    survey_node(chapter, chapter.root(), (1.0, 1.2), ctx);
+    survey_node(chapter, chapter.root(), (1.0, 1.2), false, ctx);
 
     // End surveying
     ctx.end_chapter_survey();
@@ -33,6 +33,7 @@ pub(super) fn survey_node(
     chapter: &Chapter,
     node_id: NodeId,
     inherited: (f32, f32),
+    in_noteref: bool,
     ctx: &mut ExportContext,
 ) {
     let node = match chapter.node(node_id) {
@@ -60,10 +61,16 @@ pub(super) fn survey_node(
             .unwrap_or(inherited)
     };
 
+    let in_noteref = in_noteref
+        || chapter
+            .semantics
+            .epub_type(node_id)
+            .is_some_and(|t| t.split_whitespace().any(|w| w == "noteref"));
+
     // Skip root node processing but walk children
     if node.role == Role::Root {
         for child in chapter.children(node_id) {
-            survey_node(chapter, child, metrics, ctx);
+            survey_node(chapter, child, metrics, in_noteref, ctx);
         }
         return;
     }
@@ -105,9 +112,15 @@ pub(super) fn survey_node(
         }
     }
 
+    if node.role == Role::Image && in_noteref {
+        let len = "[*]".len();
+        ctx.advance_text_offset(len);
+        ctx.record_text_metrics(metrics.0, metrics.1, len);
+    }
+
     // Recurse into children
     for child in chapter.children(node_id) {
-        survey_node(chapter, child, metrics, ctx);
+        survey_node(chapter, child, metrics, in_noteref, ctx);
     }
 }
 

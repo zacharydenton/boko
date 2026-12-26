@@ -173,7 +173,15 @@ fn build_kfx_container(book: &Book) -> crate::Result<Vec<u8>> {
 
     // 2j-2. Font entity fragments ($262)
     // These link font_family names to resource locations (from @font-face rules)
-    fragments.extend(build_font_fragments(book, &mut ctx));
+    let font_fragments = build_font_fragments(book, &mut ctx);
+    let embedded_families = collect_embedded_font_families(&font_fragments);
+    fragments.extend(font_fragments);
+
+    // Strip unembedded font_family references from KFX style entities ($157).
+    // Even with override_kindle_font=false, Kindle's KFX renderer stops
+    // inheriting the user's chosen custom font and falls back to the built-in
+    // default font whenever a style explicitly names a non-embedded font.
+    strip_unembedded_font_families(&mut fragments, &embedded_families);
 
     // Prune font payloads no $262 entity references: every font asset was
     // emitted as bcRawFont above, and the font entities' location fields are
@@ -759,4 +767,79 @@ fn serialize_fragments<'a>(
             }
         })
         .collect()
+}
+
+fn normalize_family_name(name: &str) -> String {
+    name.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase()
+}
+
+fn collect_embedded_font_families(font_fragments: &[KfxFragment]) -> BTreeSet<String> {
+    font_fragments
+        .iter()
+        .filter(|f| f.ftype == KfxSymbol::Font as u64)
+        .filter_map(|f| match &f.data {
+            crate::kfx::fragment::FragmentData::Ion(IonValue::Struct(fields)) => fields
+                .iter()
+                .find(|(k, _)| *k == KfxSymbol::FontFamily as u64)
+                .and_then(|(_, v)| match v {
+                    IonValue::String(s) => Some(normalize_family_name(s)),
+                    _ => None,
+                }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn should_keep_kfx_font_family(value: &str, embedded_families: &BTreeSet<String>) -> bool {
+    value.split(',').any(|part| {
+        let fam = normalize_family_name(part);
+        fam == "monospace" || embedded_families.contains(&fam)
+    })
+}
+
+fn strip_unembedded_font_families(
+    fragments: &mut [KfxFragment],
+    embedded_families: &BTreeSet<String>,
+) {
+    let ff_key = KfxSymbol::FontFamily as u64;
+    for frag in fragments.iter_mut() {
+        if frag.ftype != KfxSymbol::Style as u64 {
+            continue;
+        }
+        if let crate::kfx::fragment::FragmentData::Ion(IonValue::Struct(fields)) = &mut frag.data {
+            fields.retain(|(k, v)| {
+                if *k != ff_key {
+                    return true;
+                }
+                match v {
+                    IonValue::String(s) => should_keep_kfx_font_family(s, embedded_families),
+                    _ => true,
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod font_filter_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_embedded_and_monospace_drops_unembedded() {
+        let mut embedded = BTreeSet::new();
+        embedded.insert("myfont".to_string());
+        assert!(should_keep_kfx_font_family("\"MyFont\"", &embedded));
+        assert!(should_keep_kfx_font_family(
+            "Consolas, monospace",
+            &embedded
+        ));
+        assert!(!should_keep_kfx_font_family("PingFang SC", &embedded));
+        assert!(!should_keep_kfx_font_family(
+            "\"FZFangSong-Z02S\"",
+            &embedded
+        ));
+        assert!(!should_keep_kfx_font_family("\"FZKai-Z03S\"", &embedded));
+    }
 }
