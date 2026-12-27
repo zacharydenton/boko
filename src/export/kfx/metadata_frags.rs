@@ -179,6 +179,14 @@ pub(super) fn build_content_features_fragment(ctx: &ExportContext) -> KfxFragmen
         feature_entry("SDK.Marker", "CanonicalFormat", 1),
     ];
 
+    if ctx.language_expansion {
+        features.push(feature_entry(
+            "com.amazon.yjconversion",
+            "reflow-language-expansion",
+            1,
+        ));
+    }
+
     // HDV ("high-definition variant") declares images above the classic
     // 1920px bound; the reference only emits it when such an image exists.
     if ctx.has_hdv_image {

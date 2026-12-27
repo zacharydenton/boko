@@ -879,6 +879,74 @@ fn kfxcheck_reports_no_errors() {
     );
 }
 
+/// Previewer 4 declares language expansion v1 for Russian text even when the
+/// XHTML has no language attributes. The OPF language determines the feature.
+#[test]
+fn language_expansion_follows_publication_language() {
+    for (lang, expected) in [
+        ("ru", true),
+        ("ru-RU", true),
+        ("RU_ru", true),
+        ("rus", true),
+        ("uk-UA", true),
+        ("ukr", true),
+        ("en", false),
+        ("fr", false),
+        ("rue", false),
+        ("und", false),
+    ] {
+        let mut book = common::EpubBuilder::new("Language test")
+            .language(lang)
+            .doc(common::Doc::new(
+                "text/one.xhtml",
+                "One",
+                "<p>Кириллица. Latin.</p>",
+            ))
+            .book();
+        let kfx = common::export_to_bytes(&mut book, Format::Kfx);
+        let fragments = parse_entities(&kfx, KfxSymbol::ContentFeatures as u32);
+        assert_eq!(fragments.len(), 1);
+        let features = fragments[0]
+            .get(KfxSymbol::Features as u64)
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let entries: Vec<_> = features
+            .iter()
+            .filter(|v| {
+                v.get(KfxSymbol::Key as u64).and_then(IonValue::as_string)
+                    == Some("reflow-language-expansion")
+            })
+            .collect();
+        assert_eq!(entries.len(), usize::from(expected), "{lang}");
+        if let Some(entry) = entries.first() {
+            assert_eq!(
+                entry
+                    .get(KfxSymbol::Namespace as u64)
+                    .and_then(IonValue::as_string),
+                Some("com.amazon.yjconversion")
+            );
+            let version = entry
+                .get(KfxSymbol::VersionInfo as u64)
+                .unwrap()
+                .get(KfxSymbol::Version as u64)
+                .unwrap();
+            assert_eq!(
+                version
+                    .get(KfxSymbol::MajorVersion as u64)
+                    .and_then(IonValue::as_int),
+                Some(1)
+            );
+            assert_eq!(
+                version
+                    .get(KfxSymbol::MinorVersion as u64)
+                    .and_then(IonValue::as_int),
+                Some(0)
+            );
+        }
+    }
+}
+
 fn kfx_families(book: &mut boko::Book) -> (Option<String>, Vec<String>) {
     let kfx = common::export_to_bytes(book, Format::Kfx);
     let family = |value: &IonValue| {

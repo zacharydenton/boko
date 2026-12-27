@@ -660,6 +660,9 @@ pub struct ExportContext {
     /// direction, and what content without its own direction inherits.
     pub rtl: bool,
 
+    /// Declare reflow-language-expansion in the KFX content features.
+    pub(crate) language_expansion: bool,
+
     /// Fragment ID generator (starts at `IdGenerator::FRAGMENT_MIN_ID`, 866).
     pub fragment_ids: IdGenerator,
 
@@ -880,6 +883,7 @@ impl ExportContext {
         Self {
             symbols,
             rtl: false,
+            language_expansion: false,
             fragment_ids: IdGenerator::new(),
             resource_registry: ResourceRegistry::new(),
             section_ids: Vec::new(),

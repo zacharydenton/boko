@@ -80,6 +80,13 @@ fn build_kfx_container(book: &Book) -> crate::Result<Vec<u8>> {
     let container_id = generate_container_id(&format!("{}\n{}", meta.identifier, meta.title));
     let mut ctx = ExportContext::new();
     ctx.rtl = meta.is_rtl();
+    // Previewer 4 emits this feature for Russian and Ukrainian publications,
+    // including XHTML without lang attributes. Match the primary subtag only.
+    let primary = meta.language.trim().split(['-', '_']).next().unwrap_or("");
+    ctx.language_expansion = matches!(
+        primary.to_ascii_lowercase().as_str(),
+        "ru" | "rus" | "uk" | "ukr"
+    );
 
     // ========================================================================
     // PASS 1: SURVEY (Read-Only / State Accumulation)
