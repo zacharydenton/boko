@@ -93,6 +93,8 @@ fn build_kfx_container(book: &Book) -> crate::Result<Vec<u8>> {
     // (the user's device font-size setting), like reference output. Must be
     // resolved before Pass 2 registers any styles.
     ctx.resolve_font_scale();
+    let font_faces = book.font_faces();
+    ctx.resolve_body_family(&font_faces);
 
     // After Pass 1: ctx.symbols is COMPLETE, ctx.position_map has all EIDs
     // Note: TOC anchor entity IDs are computed AFTER Pass 2 chapter processing
@@ -173,7 +175,7 @@ fn build_kfx_container(book: &Book) -> crate::Result<Vec<u8>> {
 
     // 2j-2. Font entity fragments ($262)
     // These link font_family names to resource locations (from @font-face rules)
-    fragments.extend(build_font_fragments(book, &mut ctx));
+    fragments.extend(build_font_fragments(font_faces, &mut ctx));
 
     // Prune font payloads no $262 entity references: every font asset was
     // emitted as bcRawFont above, and the font entities' location fields are

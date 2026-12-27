@@ -84,11 +84,13 @@ pub(super) fn build_font_data_fragment(
 ///
 /// Font entities link font_family names (e.g., "cover-Ubuntu") to resource locations.
 /// This enables Kindle to properly render custom fonts.
-pub(super) fn build_font_fragments(book: &Book, ctx: &mut ExportContext) -> Vec<KfxFragment> {
+pub(super) fn build_font_fragments(
+    font_faces: Vec<crate::model::FontFace>,
+    ctx: &mut ExportContext,
+) -> Vec<KfxFragment> {
     use crate::style::{FontStyle, FontWeight};
 
     let mut fragments = Vec::new();
-    let font_faces = book.font_faces();
 
     for font_face in font_faces {
         // Check if the font file exists as a resource

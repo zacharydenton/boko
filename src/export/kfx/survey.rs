@@ -19,20 +19,20 @@ pub(super) fn survey_chapter(
     let _fragment_id = ctx.begin_chapter_survey(chapter_id, source_path);
 
     // Walk the IR tree
-    survey_node(chapter, chapter.root(), (1.0, 1.2), ctx);
+    survey_node(chapter, chapter.root(), (1.0, 1.2, None), ctx);
 
     // End surveying
     ctx.end_chapter_survey();
 }
 
 /// Recursively survey a node and its children. `inherited` is the nearest
-/// styled ancestor's (absolute font size, line-height in em of its font) —
+/// styled ancestor's (absolute font size, line-height in em of its font, family) —
 /// text leaves often carry the default StyleId while their metrics live on
 /// the paragraph node.
-pub(super) fn survey_node(
-    chapter: &Chapter,
+fn survey_node<'a>(
+    chapter: &'a Chapter,
     node_id: NodeId,
-    inherited: (f32, f32),
+    inherited: (f32, f32, Option<&'a str>),
     ctx: &mut ExportContext,
 ) {
     let node = match chapter.node(node_id) {
@@ -55,7 +55,7 @@ pub(super) fn survey_node(
                     crate::style::Length::Px(x) => x / 16.0 / abs.max(1e-6),
                     crate::style::Length::Rem(x) => x / abs.max(1e-6),
                 };
-                (abs, line_em)
+                (abs, line_em, s.font_family.as_deref())
             })
             .unwrap_or(inherited)
     };
@@ -88,7 +88,9 @@ pub(super) fn survey_node(
         ctx.advance_text_offset(text.len());
         // Weight this text's metrics for body-size/leading normalization.
         ctx.record_text_metrics(metrics.0, metrics.1, text.len());
-        // We don't need to intern plain text content
+        if let Some(family) = metrics.2 {
+            ctx.record_font_family(family, text.len());
+        }
     }
 
     // Math contributes its readable linearization in Pass 2 only on the

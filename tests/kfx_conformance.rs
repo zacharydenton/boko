@@ -878,3 +878,62 @@ fn kfxcheck_reports_no_errors() {
         "kfxcheck reported errors:\n{stdout}"
     );
 }
+
+fn kfx_families(book: &mut boko::Book) -> (Option<String>, Vec<String>) {
+    let kfx = common::export_to_bytes(book, Format::Kfx);
+    let family = |value: &IonValue| {
+        value
+            .get(KfxSymbol::FontFamily as u64)
+            .and_then(IonValue::as_string)
+            .map(str::to_owned)
+    };
+    let docs = parse_entities(&kfx, KfxSymbol::DocumentData as u32);
+    let styles = parse_entities(&kfx, KfxSymbol::Style as u32);
+    (family(&docs[0]), styles.iter().filter_map(family).collect())
+}
+
+#[test]
+fn dominant_serif_uses_reader_default_but_keeps_distinct_faces() {
+    let mut book = common::EpubBuilder::new("Custom font")
+        .css("body {font-family: 'Times New Roman', serif} h1 {font-family: Arial, sans-serif}")
+        .doc(common::Doc::new(
+            "text/one.xhtml",
+            "One",
+            "<h1>Title</h1><p>Longer body with <em>emphasis</em> and a normal sentence.</p>",
+        ))
+        .book();
+    let (doc, styles) = kfx_families(&mut book);
+    assert_eq!(doc.as_deref(), Some("times new roman"));
+    assert!(styles.iter().any(|s| s == "default,serif"));
+    assert!(styles.iter().any(|s| s == "Arial, sans-serif"));
+    assert!(!styles.iter().any(|s| s.contains("Times New Roman")));
+}
+
+#[test]
+fn embedded_and_non_body_fonts_stay_explicit() {
+    for (css, face) in [
+        (
+            "@font-face { font-family: Publisher; src: url('../fonts/test.ttf'); } p { font-family: Publisher, serif }",
+            "Publisher, serif",
+        ),
+        ("h1 { font-family: Georgia, serif }", "Georgia, serif"),
+        (
+            "p { font-family: Courier, monospace }",
+            "Courier, monospace",
+        ),
+        ("p { font-family: A, B, serif }", "A, B, serif"),
+    ] {
+        let mut book = common::EpubBuilder::new("Custom font")
+            .css(css)
+            .font("fonts/test.ttf", vec![0, 1, 0, 0, 0, 0, 0, 0])
+            .doc(common::Doc::new(
+                "text/one.xhtml",
+                "One",
+                "<h1>Title</h1><p>A longer block of prose to establish the main family.</p>",
+            ))
+            .book();
+        let (doc, styles) = kfx_families(&mut book);
+        assert!(doc.is_none(), "{css}");
+        assert!(styles.iter().any(|s| s == face), "{css} {styles:?}");
+    }
+}

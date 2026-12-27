@@ -792,6 +792,10 @@ pub struct ExportContext {
     /// accumulated during the survey pass to find the dominant body size.
     font_size_weights: FxHashMap<u32, u64>,
 
+    /// Track the main prose face separately from headings and other accents.
+    family_weights: FxHashMap<String, u64>,
+    pub(crate) body_family: Option<String>,
+
     /// Global font scale so the dominant body size renders at 1rem — the
     /// user's chosen device font size. Reference KFX normalizes the same
     /// way: a book whose stylesheet sets body text to 13px must not render
@@ -906,6 +910,8 @@ impl ExportContext {
             default_style_used: false,
             dropcap_suppress: false,
             font_size_weights: FxHashMap::default(),
+            family_weights: FxHashMap::default(),
+            body_family: None,
             font_scale: 1.0,
             line_height_weights: FxHashMap::default(),
             line_scale: 1.0,
@@ -1044,6 +1050,45 @@ impl ExportContext {
             .or_insert(0) += bytes as u64;
     }
 
+    pub(crate) fn record_font_family(&mut self, family: &str, bytes: usize) {
+        if let Some(weight) = self.family_weights.get_mut(family) {
+            *weight += bytes as u64;
+        } else {
+            self.family_weights.insert(family.to_owned(), bytes as u64);
+        }
+    }
+
+    /// Previewer moves a dominant named serif face to document_data and
+    /// references it as "default,serif" in styles. This leaves the reader's
+    /// font selector in control. Leave embedded faces and complex stacks alone.
+    pub(crate) fn resolve_body_family(&mut self, faces: &[crate::model::FontFace]) {
+        let total: u64 = self.font_size_weights.values().sum();
+        let Some((stack, _)) = self.family_weights.iter().find(|&(_, &n)| n > total / 2) else {
+            return;
+        };
+        if let Some(name) = Self::named_serif(stack)
+            && !faces
+                .iter()
+                .any(|f| f.font_family.eq_ignore_ascii_case(name))
+        {
+            self.body_family = Some(name.to_ascii_lowercase());
+        }
+    }
+
+    /// Only a single named face followed by the generic serif fallback qualifies.
+    fn named_serif(stack: &str) -> Option<&str> {
+        let (name, fallback) = stack.split_once(',')?;
+        let name = name.trim();
+        if !fallback.trim().eq_ignore_ascii_case("serif") {
+            return None;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "" | "default" | "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy"
+            | "system-ui" => None,
+            _ => Some(name),
+        }
+    }
+
     /// Resolve the global font scale from the surveyed weights: the
     /// text-dominant absolute size maps to 1rem. No-op when the dominant
     /// size is already within 2% of 1rem; clamped to a sane range.
@@ -1111,10 +1156,20 @@ impl ExportContext {
             builder.ingest_ir_style_with_parent(ir_style, parent);
         }
         let mut kfx_style = builder.build();
+        use super::style_schema::KfxValue;
+        use super::symbols::KfxSymbol;
+        if let Some(body) = &self.body_family
+            && let Some(KfxValue::String(stack)) = kfx_style.get(KfxSymbol::FontFamily)
+            && Self::named_serif(stack).is_some_and(|name| name.eq_ignore_ascii_case(body))
+        {
+            kfx_style.set(
+                KfxSymbol::FontFamily,
+                KfxValue::String("default,serif".into()),
+            );
+        }
         // Block backgrounds paint the box, not the text run: reference
         // output uses fill_color on block styles (text_background_color is
         // for inline style_events; see register_inline_style_id).
-        use crate::kfx::symbols::KfxSymbol;
         if let Some(value) = kfx_style.remove(KfxSymbol::TextBackgroundColor) {
             kfx_style.set(KfxSymbol::FillColor, value);
         }

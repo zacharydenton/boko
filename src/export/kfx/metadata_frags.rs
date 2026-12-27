@@ -271,7 +271,7 @@ pub(super) fn build_document_data_fragment(ctx: &ExportContext) -> KfxFragment {
     // Calculate max_id from context (highest EID used)
     let max_id = ctx.max_eid();
 
-    let document_data = IonValue::Struct(vec![
+    let mut fields = vec![
         (
             KfxSymbol::Direction as u64,
             IonValue::Symbol(
@@ -326,7 +326,13 @@ pub(super) fn build_document_data_fragment(ctx: &ExportContext) -> KfxFragment {
             KfxSymbol::ReadingOrders as u64,
             IonValue::List(vec![reading_order]),
         ),
-    ]);
+    ];
+    if let Some(family) = &ctx.body_family {
+        fields.push((
+            KfxSymbol::FontFamily as u64,
+            IonValue::String(family.clone()),
+        ));
+    }
 
-    KfxFragment::singleton(KfxSymbol::DocumentData, document_data)
+    KfxFragment::singleton(KfxSymbol::DocumentData, IonValue::Struct(fields))
 }
